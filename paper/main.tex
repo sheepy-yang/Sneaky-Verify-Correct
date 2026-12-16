@@ -1,0 +1,166 @@
+\documentclass[sigconf,screen,review,anonymous]{acmart}
+\setcopyright{none}
+\settopmatter{printacmref=false}
+
+\newcommand{\chartbar}[2]{\makebox[51pt][l]{\rule{#1pt}{4pt}\,\scriptsize #2}}
+\newcommand{\rate}[2]{\frac{\#\{#1\}}{\#\{#2\}}}
+
+\begin{document}
+\title{Can a Multimodal Verifier Tell When a Solution Misreads the Image?}
+\subtitle{Reference-Free Diagnosis and Repair under Paired Visual Interventions}
+\author{Anonymous Author(s)}
+\renewcommand{\shortauthors}{Anonymous Author(s)}
+
+\begin{abstract}
+A solution to a visual reasoning problem can be internally consistent and still be wrong because it reads a value or relation incorrectly from the image. Agreement with the final answer does not establish that a verifier noticed this error, and a plausible rewrite does not establish that a repair model used the image. We propose a paired evaluation that holds the question and candidate solution fixed while editing either a relevant visual cue, which should change the verdict, or an irrelevant cue, which should not. The protocol scores the first invalid step and its supporting image region, and distinguishes repairs of invalid solutions from corruption of valid ones. We further specify a visual extension of Sneaky--Verify--Correct, an alternating training procedure in which a generator supplies deceptive candidates, a verifier attributes errors to evidence, and an editor repairs rejected candidates without access to a reference solution. A text-only prototype and data checks are complete; the visual training and benchmark evaluations described here are proposed, not measured.
+\end{abstract}
+
+\ccsdesc[500]{Computing methodologies~Computer vision tasks}
+\ccsdesc[300]{Computing methodologies~Natural language processing}
+\keywords{multimodal reasoning, visual evidence, error localization, solution repair}
+\maketitle
+
+\section{Introduction}
+
+Suppose a solution correctly adds two numbers but reads one of them from the wrong bar. An editor could change the final answer without identifying the wrong bar, while a verifier could reject the calculation based on linguistic patterns alone. On an ordinary benchmark both behaviors might earn credit. A stronger test holds the written solution fixed and changes what the image supports. If the first step was valid for one image and invalid for the other, the verdict and localization should change accordingly. Conversely, changing a label that the solution never uses should not trigger a rejection. Figure~\ref{fig:pair} illustrates both cases.
+
+The question is not whether images improve average answer accuracy. It is whether a system can \emph{use the relevant pixels to decide which step is wrong and then repair that step without damaging valid reasoning}. MathVerse varies the distribution of information between image and text to test visual reliance~\cite{zhang2025mathverse}. Multimodal process reward models assess step quality and can rerank candidate solutions~\cite{wang2026visualprm,chan2026prmbenchv}. We focus on a different unit of evaluation: the same written candidate under a verified change in one visual premise. This controls for candidate length, fluency, and arithmetic, all of which can be predictive in unpaired comparisons. We also vary the diagnostic message independently of the repair model, which lets us separate the value of the message from the editor's ability to re-solve the problem.
+
+This draft specifies three linked studies. First, we test whether a verifier follows relevant image changes while remaining stable under matched irrelevant changes. Second, we test whether a separately trained editor improves process-valid repair, rather than just answer matching, at an acceptable cost to initially valid solutions. Third, we isolate the contribution of a grounded diagnosis by replacing it with a neutral or misleading message while keeping the candidate, image, and editor fixed. The completed artifact is a textual prototype. The visual pipeline, data collection, and model results are not yet available; the following sections distinguish proposed procedures from observed checks.
+
+\begin{figure*}[t]
+  \centering
+  \small
+  \begin{tabular}{@{}l@{\hspace{2em}}l@{\hspace{2em}}l@{}}
+    \toprule
+    \textbf{Original chart} & \textbf{Relevant edit} & \textbf{Irrelevant edit} \\
+    \midrule
+    Mon\quad\chartbar{32}{8} & Mon\quad\chartbar{32}{8} & Mon\quad\chartbar{24}{6} \\
+    Tue\ \quad\chartbar{32}{8} & Tue\ \quad\chartbar{24}{6} & Tue\ \quad\chartbar{32}{8} \\
+    Wed\quad\chartbar{16}{4} & Wed\quad\chartbar{16}{4} & Wed\quad\chartbar{16}{4} \\
+    \midrule
+    Accept; answer 12 & Reject at step 1; answer 10 & Accept; answer 12 \\
+    \bottomrule
+  \end{tabular}
+  \caption{An illustrative intervention, not a benchmark item or a model result. The question (``How many books were borrowed on Tuesday and Wednesday combined?'') and candidate are identical in all three conditions: (1)~Tuesday has 8; (2)~Wednesday has 4; (3)~the total is 12. In the middle chart the first invalid step is the reading of Tuesday's value, not the addition. The right chart applies the same numerical change to a cue that the candidate does not use.}
+  \Description{Three bar charts show borrowing totals for Monday through Wednesday. Changing Tuesday from eight to six invalidates a fixed candidate at its first step. Changing Monday from eight to six leaves the same candidate valid.}
+  \label{fig:pair}
+\end{figure*}
+
+\section{Related Work}
+
+\paragraph{Visual reliance and process evaluation.}
+MathVerse constructs versions of visual math problems with different distributions of visual and textual information~\cite{zhang2025mathverse}. We propose using image-dependent versions for external testing where licensing and annotation permit, without treating their final answers as first-error labels. CofactGVR perturbs a model-proposed region while holding the original image and question fixed to measure how that region affects answer reasoning~\cite{zhang2026cofactgvr}. In contrast, we intervene on the image itself while holding an entire candidate solution fixed and ask whether its first invalid claim changes. VisualPRM learns step scores for multimodal solutions and applies them to best-of-$N$ selection~\cite{wang2026visualprm}. PRMBench-V and ErrorRadar provide fine-grained labels for multimodal detection, with ErrorRadar drawing on authentic student mistakes~\cite{chan2026prmbenchv,yan2026errorradar}. We propose using their native detection tasks for external validity; neither supplies the paired edits or repair labels defined here.
+
+\paragraph{Diagnosis, repair, and training on errors.}
+Process supervision distinguishes the validity of intermediate steps from final outcomes~\cite{lightman2024verify}; ProcessBench operationalizes this distinction through earliest-error localization on fixed textual math candidates~\cite{zheng2025processbench}. Tyen et al. separate error finding from repair given a location~\cite{tyen2024llms}. Hide and Seek Game (HSG) trains an error generator against a diagnosis role~\cite{zou2026hide}. Alternating error generation and diagnosis are therefore not themselves the proposed novelty. The proposed extension couples evidence-sensitive verification with independently trained, selectively routed repair and evaluates both under controlled visual interventions.
+
+\section{Task and Paired Instances}
+\label{sec:task}
+
+Let $x=(q,I)$ consist of a question and an image. Let $y=(s_1,\ldots,s_m,a)$ contain numbered reasoning steps and a final answer. An offline annotation includes the earliest invalid index $k$, an error type, and, for a visual error, the evidence regions and the factual reading that bears on $s_k$. We append the answer as step $m+1$ when only the answer is invalid, and use $k=-1$ for a fully valid candidate. A verifier may abstain, but an abstention is neither an exact localization nor a correct acceptance on a determinate item. A step that correctly follows from an earlier false premise does not supersede that premise as the first error. A correct final answer never overrides a process error.
+
+\paragraph{What the models see.}
+At evaluation, the verifier sees $(q,I,y)$ and outputs a verdict, an index, and, when applicable, a region and a statement of what that region shows. The editor sees the same inputs plus the verifier's diagnosis, but not its training label, a reference solution, or a gold answer. The scorer has separate access to annotations and references. ``Reference-free'' describes inference prompts, not the training objectives or offline evaluation. In particular, the implemented text SVC generator can read a training reference solution; the local HSG adaptation does not directly supply gold to the role prompts. Providing the image is essential: it is the evidence to be checked, not a worked solution.
+
+\paragraph{Label-changing and label-preserving edits.}
+For each source item in the controlled suite, construct an evidence-changing view and a matched sham view. In the evidence-changing view, change one relevant quantity or relation and regenerate any dependent marks (e.g., both the displayed number and bar length). Preserve a solvable question. In the sham view, edit an irrelevant quantity using the same rendering pipeline and comparable visual magnitude. For the primary binary-flip suite, keep $q$ and $y$ byte-identical across views. Construct candidates for both directions of the edit: one valid for the source view and one valid for the altered view. Pair each valid view with a matched sham when possible and report sham coverage rather than silently discarding unmatched items. Counterbalance values, edit directions, cue positions, and the order of independently presented views. Neither the edit mask nor the fact of editing is supplied at inference. The paired test is not a request to compare two images in one prompt.
+
+\paragraph{Independent labels and artifact checks.}
+Begin with chart readings and explicit diagram labels or markings; do not treat geometric appearance as a proof. Programmatic rendering can produce scene-level values, arithmetic targets, and candidate region boxes. Independent annotators must still check legibility at model resolution, whether a step is supported or contradicted, and whether rendering changes introduce other cues. For natural diagrams, two annotators label the earliest invalid step and evidence independently, adjudicate disagreements, and record exclusions and pre-adjudication agreement. Ambiguous items are not mixed into the primary determinate set. For attribution, accept any pre-annotated valid evidence set; if a claim depends on more than one region, require each required cue. Keep separate strata for visual, nonvisual, and mixed errors and include process-invalid candidates that happen to have the correct final answer. A held-out natural-image split tests whether trends extend beyond the controlled renderer.
+
+\section{Sneaky--Verify--Correct}
+\label{sec:method}
+
+\subsection{Implemented Text Protocol}
+
+SVC shares a frozen language backbone, with independent low-rank adapters~\cite{hu2022lora} for Sneaky, Verify, and Correct. After supervised warm-start, one cycle updates those adapters in that order while holding the other roles fixed. The Sneaky reward favors well-formed candidates with an incorrect final answer that Verify explicitly accepts. Verify receives a balanced sample of valid and invalid candidates, with reinforcement rewards primarily for the verdict; earliest-error labels mainly enter through supervised examples. Correct trains on rejected candidates, rewarding repair and matching the first-error label when available, and penalizing corruption of valid inputs. A bounded replay pool retains eligible candidates and revisions. The Hugging Face implementation uses clipped group-relative updates in the style of GRPO~\cite{shao2024deepseekmath}, without a reference KL term in the default SVC update; constant-reward groups do not update the policy.
+
+We also implement a local HSG adaptation with a shared Sneaky/Diagnosis adapter. Sneaky updates first, and Diagnosis samples from the updated adapter; a frozen base model performs Correction from the candidate and diagnosis, without a separate question input. Gold can be used by the scorer but is not directly given to role prompts. The two optional reward factors isolate exact localization on oracle-labeled synthetic errors and separate invalid outputs from false acceptance or valid-but-unsuccessful repairs. This is an adapted comparison protocol, not a reported replication of the original HSG results. Because it differs from SVC in input exposure, parameter sharing, and scheduling, the comparison cannot identify the standalone effect of training the editor.
+
+\subsection{Proposed Visual Extension}
+
+\paragraph{Controlled hard negatives.}
+Start with a frozen vision-language backbone and role-specific adapters. On training images with verified scene facts, Sneaky proposes a wrong visual premise and its downstream reasoning. Admit a proposal to the controlled pool only if a scene oracle or blinded review confirms the first error and that the preceding prefix is valid. Require internally consistent downstream arithmetic when the intent is to isolate visual reading. Keep verified valid candidates for verifier training, along with nonvisual errors so that the verifier cannot infer error type from the presence of an image. Prefer plausible false accepts from lagged verifier checkpoints rather than training only against the current verifier, and measure difficulty with a fixed independent verifier. An unparseable diagnosis is not a false accept.
+
+\paragraph{Evidence reward and selective repair.}
+On images with checked labels, split the verifier reward into verdict correctness, exact earliest-error detection, and evidence correctness. For a parseable output, let $V$, $L$, and $G$ indicate a correct verdict, exact earliest-error index, and jointly correct region and cue reading. Let $m_L$ and $m_G$ mark available labels for an invalid candidate, with $m_G$ restricted to visual errors. A candidate reward is
+\begin{equation}
+  R_{\mathrm{verify}} = V(1+\lambda_L m_L L+\lambda_G m_G L G),
+\end{equation}
+with nonnegative weights and zero reward for unparseable outputs. Evidence credit requires the correct verdict, step, region, and reading; overlap alone earns no evidence credit. Report the fraction of training examples and update groups for which each term is active. Do not infer first-error labels from the final answer. Tune weights and coordinate tolerances on development examples before using the held-out test. Compare verdict-only, verdict-plus-index, and full evidence objectives with the same labeled examples. Report format failures separately for each arm so that easier serialization cannot masquerade as better verification.
+
+At inference, only rejected candidates are sent to the editor in the default protocol; unchanged candidates are retained on acceptance or invalid output. The editor may keep the candidate if it cannot justify a revision. A proposed training reward credits corrections only when the revised solution is grounded and valid under an available oracle; terminal-answer matches from open-ended examples are logged separately. Penalize damage to valid candidates, including those misrouted by Verify. To isolate the benefit of training Correct, freeze an SFT editor in the matched ablation and reuse the same verifier outputs and routing for both editors. Report full-stack performance separately, where verification and correction may both change.
+
+\section{Evaluation Protocol}
+\label{sec:evaluation}
+
+\subsection{Controlled Comparisons}
+
+\begin{table*}[t]
+  \centering
+  \small
+  \caption{Planned comparisons. A matched ablation changes the named factor while holding the data, checkpoint initialization, or inference inputs fixed as indicated. No row reports a model result.}
+  \label{tab:comparisons}
+  \begin{tabular}{@{}p{.21\textwidth}p{.38\textwidth}p{.34\textwidth}@{}}
+    \toprule
+    Question & Contrast & Main measurement \\
+    \midrule
+    Does verification use the image? & Original vs. relevant edit vs. matched sham; same question and candidate. Include an identical-text, image-omitted run. & Paired verdict and first-error success, sham stability, and region-plus-fact accuracy. \\
+    Does adaptive error generation help? & Supervised-only; matched fixed-negative update vs. online Sneaky update at the same example and token budgets. & Paired localization gain and false accepts on an independent fixed candidate pool. \\
+    Does grounding supervision help? & Verdict only, verdict plus first error, and full evidence reward on the same labeled instances. & Grounded localization and performance on unedited natural images. \\
+    Does diagnosis or editor training help? & Frozen vs. trained editor with fixed routing; real, neutral, misleading, and oracle diagnosis with the same editor. & Process-valid repair, damage to valid solutions, and answer-only changes. \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\paragraph{Baselines.}
+Table~\ref{tab:comparisons} lists the main contrasts. Compare against the frozen vision-language backbone prompted as verifier and editor, a single-call revise baseline, and a base-model re-solve baseline that sees the original problem and image but not the candidate. Report VisualPRM on detection tasks where its score-to-label threshold and earliest-error decoding can be calibrated on development data. Do not equate reranking accuracy with repair. Use a common candidate pool generated by model families not used for opponent selection; separately report candidate generation quality under fixed independent judges. Compare methods at matched candidate visibility and image resolution. For training claims, report attempted and effective updates, generated and optimized tokens, and compute; matching optimizer steps alone need not match supervision or cost. Keep the text HSG comparison and its reward ablations separate from the visual baselines.
+
+\paragraph{Testing diagnostic content.}
+Use the same editor, image, candidate, and decoding settings; intervene only on the message. The real and neutral messages share the same task schema, and the neutral message gives no step or evidence. A misleading diagnosis uses a plausible wrong region or error location without smuggling in the answer; an oracle diagnosis supplies a checked location and evidence statement, not a worked repair. Check message lengths and repeat on a length-matched subset. Evaluate all arms on the same prespecified set of routed cases, including initially valid candidates when routed. This tests reliance on the message rather than conflating more frequent routing with better feedback. A separate forced-routing diagnostic can measure whether conclusions depend on which cases the verifier selects; do not substitute it for deployment metrics.
+
+\subsection{Metrics and Inference}
+
+\paragraph{Detection and visual attribution.}
+Define $J(y,I)$ as one if the model gives the correct verdict and first-error index for $y$ on $I$, and zero otherwise, including invalid outputs. On the primary set, pair a view $I^+$ where $y$ is valid and a view $I^-$ where it is invalid. Pair success is
+\begin{equation}
+  \operatorname{PairAcc}=\operatorname{mean}_{(y,I^+,I^-)}
+       J(y,I^+)\,J(y,I^-).
+\end{equation}
+This score is zero for a deterministic image-agnostic verifier on those pairs. For the sham condition, report joint correctness on the original and its sham and the raw prediction-change rate, since a consistently wrong prediction is not a success. Separately report per-class verdict accuracy, earliest-error hit rate on invalid inputs, and grounded hit rate on visual errors (correct index, region, and reading jointly). The evidence criterion combines a predeclared region-overlap rule and factual agreement. Include region-only and factual-only scores to diagnose the bottleneck. Compare image-present and image-omitted inputs on the same verdict/index endpoints, not on region localization. A text-only or no-image control is not expected to localize visual evidence.
+
+\paragraph{Repair and preservation.}
+Let $z$ be original process validity and $z'$ the validity of the deployed output after routing and fallback. Report both conditional transition rates with counts:
+\begin{equation}
+\begin{aligned}
+  \operatorname{Repair}&=\rate{z=0,z'=1}{z=0},\\
+  \operatorname{Damage}&=\rate{z=1,z'=0}{z=1}.
+\end{aligned}
+\end{equation}
+Use all labeled originals in each denominator, not just routed samples. Under this definition, a missed invalid candidate remains a failed repair; a malformed editor response reverts to its original candidate and is counted as a format failure. Report damage among routed valid candidates separately as an editor safety diagnostic. Use identical transition definitions for final-answer correctness and mark them as answer-only, not process repair. In the text prototype the current SVC and HSG reports use different corruption denominators; derive unified transitions from saved per-candidate predictions before comparing headline rates. Report any unscorable outputs, exclusion rules, and denominator counts. Human-check open-ended edits without showing annotators the method or result arm; do not count a correct final number as a verified process.
+
+\paragraph{Analysis units and decision criteria.}
+The independent unit is the source problem, not the edit, candidate, or decoding seed. Compute paired differences with all variants from a source problem resampled together to obtain 95\% cluster-bootstrap intervals. Use a development-only pilot to choose the sample size, freeze primary contrasts, and report their intervals separately from exploratory breakdowns. Report all training seeds individually and pair inference seeds where applicable. A visual-use claim requires improved joint performance on changed pairs without a corresponding rise in erroneous changes on shams. A repair claim requires improved process-valid transitions, with damage and its uncertainty reported alongside. Inspect blinded samples from false accepts, wrong locations, correct answers with invalid reasoning, irrelevant-cue sensitivity, and diagnosis-induced damage. Subdivide outcomes by cue type, natural versus rendered source, image legibility, and generator family; report group sizes to avoid interpreting sparse strata as trends.
+
+\subsection{Data Splits and Reproducibility}
+
+Reserve all variants of a source question, including diagrams, edit families, and candidate solutions, for one split. In addition to exact text matching, screen image hashes and likely near duplicates, with manual inspection of cross-split near matches. Hold out renderer templates and candidate-generator families for at least one robustness split. Report source versions, permissions, annotation protocol, coverage by error type, and discrepancies between scored and released sets. Select checkpoints and thresholds on development data only. For external data such as MathVerse, PRMBench-V, or ErrorRadar, disclose changes in task, preprocessing, and subsets; report native detection or final-answer metrics separately from the controlled evaluation. Publish prompts, configurations, pinned backbones, scoring rules, and per-candidate outputs in the permitted anonymous artifact. The artifact must distinguish generated proposals from human-verified labels and document model assistance used for data construction or judgments.
+
+\section{Completed Checks and Evidence Boundary}
+
+The current implementation is text-only. Its training-pool audit uses NFKC normalization and removes whitespace before exact question matching. Of 7,473 unique GSM8K training questions, 5 overlap the union of the checked evaluation inputs, leaving 7,468 eligible questions. For the three-source pool (GSM8K, MATH, and NuminaMath-TIR), 64 of 70,638 unique questions are excluded, leaving 70,574. These are audited pool sizes, not examples consumed in a training run. Exact matching cannot exclude paraphrases, source-template overlap, or pretraining exposure.
+
+The deterministic arithmetic smoke test uses 64 held-out generated problems and 128 candidates. Its untrained demo policy accepts all 64 erroneous candidates; its trained rule-action policy repairs all 64. Neither policy routes initially valid candidates to repair, so the \emph{conditional} damage rate is undefined in that check. Because the backend restricts actions and uses an executable oracle, this result checks the training and evaluation path, not language-model ability or the contribution of alternating training. Full language-model training results are not yet available. The adapted HSG release is used for textual detection and answer-scored repair, without treating its diagnoses as earliest-error truth; ProcessBench provides localization but not the repair outcome for this protocol.
+
+\section{Limitations and Conclusion}
+
+An image-only intervention shows sensitivity to the manipulated input; it does not establish that all reasoning steps are grounded. Even paired tests may be sensitive to rendering artifacts or visual distributions, which motivates matched shams, blinded review, and unedited external data. A cited region can overlap a true cue for the wrong reason; the claim associated with the region must also be checked. Natural diagrams may admit alternate interpretations or proofs, and excluding unresolved examples narrows the claims. The scope here is static charts and diagrams, not general multimedia reasoning. A text-only pass cannot establish image use, and neither automatic answer scoring nor a single model judge can establish process validity.
+
+The proposed test makes a concrete prediction: a verifier should change its judgment when the evidence that a candidate depends on changes, but not when an irrelevant cue does. The corresponding repair test asks whether acting on that diagnosis fixes the error without introducing a new one. The present draft specifies how to measure both; empirical conclusions await the paired visual and external evaluations.
+
+\paragraph{Writing disclosure.} A generative AI assistant (OpenAI Codex) helped draft and revise this working manuscript, including the experimental protocol. It was not used to produce the reported text-only audit counts or the smoke-test outputs. The author team must verify the manuscript and update this disclosure before submission.
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+\end{document}

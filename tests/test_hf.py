@@ -63,7 +63,8 @@ class HFTest(unittest.TestCase):
             data.write_text("\n".join(json.dumps({"id": index, "question": f"Compute one plus one ({index}).", "gold": "2"})
                                       for index in range(3)), encoding="utf-8")
             common = ["svc.hsg", "train", "--model", str(base), "--device", "cpu", "--local-files-only",
-                      "--train-data", f"native:{data}", "--benchmark-root", str(root / "benchmarks"), "--steps", "3",
+                      "--train-data", f"native:{data}", "--benchmark-root", str(root / "benchmarks"),
+                      "--allow-incomplete-benchmarks", "--steps", "3",
                       "--save-every", "1", "--group-size", "2", "--max-new-tokens", "12", "--max-context", "512",
                       "--diagnosis-anchors", "--reward-localization", "--reward-split-format",
                       "--validation-pairs", "1", "--validate-every", "1"]

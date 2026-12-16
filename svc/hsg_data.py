@@ -35,6 +35,27 @@ def _parquet_rows(path):
                 yield file.stem, row
 
 
+def _numina_question(row):
+    return row.get("problem") or row.get("question") or next(
+        (item["content"] for item in row.get("messages") or [] if item["role"] == "user"), None)
+
+
+def benchmark_questions(dataset, path):
+    if dataset in ("math", "numina"):
+        questions = (row["problem"] if dataset == "math" else _numina_question(row) for _, row in _parquet_rows(path))
+    else:
+        field = {"hsg": "Question", "processbench": "problem", "gsm8k": "question"}[dataset]
+        questions = (row[field] for row in read_rows(path))
+    count = 0
+    for question in questions:
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError(f"Invalid benchmark question in {path}")
+        count += 1
+        yield question
+    if not count:
+        raise ValueError(f"Empty benchmark file: {path}")
+
+
 def problems_from(dataset, path):
     if dataset == "native":
         for index, row in enumerate(read_rows(path), 1):
@@ -61,10 +82,8 @@ def problems_from(dataset, path):
             solution = boxed_solution(row["solution"])
             question = row["problem"]
         else:
-            question = row.get("problem") or row.get("question")
+            question = _numina_question(row)
             messages = row.get("messages") or []
-            if not question:
-                question = next((item["content"] for item in messages if item["role"] == "user"), None)
             answer = row.get("answer")
             solution = Solution((), str(answer).strip()) if answer is not None and str(answer).strip() else None
             if solution is None:

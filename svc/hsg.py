@@ -9,7 +9,7 @@ from os.path import relpath
 from pathlib import Path
 
 from .data import Case, Grade, arithmetic_cases, hsg_cases, native_cases, processbench_cases, read_rows
-from .hsg_data import diagnosis_anchor_pairs, final_correct, problems_from
+from .hsg_data import benchmark_questions, diagnosis_anchor_pairs, final_correct, problems_from
 from .hsg_game import evaluate_hsg, train_hsg
 from .hsg_protocol import HSGRequest, hsg_messages, parse_hsg
 
@@ -20,6 +20,15 @@ PROBLEM_DATASETS = ("gsm8k", "math", "numina", "native")
 DEFAULT_TRAIN = "gsm8k:data/train/gsm8k/train.jsonl"
 PROTOCOL = "hsg-no-gold-v1"
 TRAINING_STATE = "training_state.pt"
+MATH_SUBJECTS = ("algebra", "counting_and_probability", "geometry", "intermediate_algebra", "number_theory",
+                 "prealgebra", "precalculus")
+BENCHMARK_FILES = {
+    "hsg": ("hsg/HSG_testDataset.json",),
+    "processbench": tuple(f"processbench/{name}.json" for name in ("gsm8k", "math", "olympiadbench", "omnimath")),
+    "gsm8k": ("gsm8k/test.jsonl",),
+    "math": tuple(f"math/{name}.parquet" for name in MATH_SUBJECTS),
+    "numina": ("numinamath-tir/test.parquet",),
+}
 
 
 def _positive(value):
@@ -38,24 +47,23 @@ def _fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _known_benchmark_hashes(root):
-    hashes, checked = set(), []
-    hsg_data = root / "hsg/HSG_testDataset.json"
-    if hsg_data.is_file():
-        hashes.update(_hash(row["Question"]) for row in read_rows(hsg_data))
-        checked.append("hsg")
-    process_files = sorted((root / "processbench").glob("*.json"))
-    if process_files:
-        hashes.update(_hash(row["problem"]) for file in process_files for row in read_rows(file))
-        checked.append("processbench")
-    sources = [("gsm8k", root / "gsm8k/test.jsonl")]
-    if find_spec("pyarrow") is not None:
-        sources.extend((("math", root / "math"), ("numina", root / "numinamath-tir/test.parquet")))
-    for dataset, path in sources:
-        if path.is_file() or (path.is_dir() and any(path.rglob("*.parquet"))):
-            hashes.update(_hash(problem.question) for problem in problems_from(dataset, path))
-            checked.append(dataset)
-    return hashes, checked
+def _benchmark_inventory(root, *, allow_incomplete=False):
+    question_sets, missing = {}, []
+    parquet_available = find_spec("pyarrow") is not None
+    for dataset, paths in BENCHMARK_FILES.items():
+        for name in paths:
+            path = root / name
+            if not path.is_file():
+                missing.append(name)
+            elif path.suffix == ".parquet" and not parquet_available:
+                missing.append(f"{name} (requires pyarrow)")
+            else:
+                question_sets.setdefault(dataset, set()).update(_hash(question) for question in benchmark_questions(dataset, path))
+    if missing and not allow_incomplete:
+        raise ValueError(f"Incomplete benchmark audit under {root}: {', '.join(missing)}. "
+                         "Run bash init_data.sh --core-only and install pyarrow. "
+                         "Use --allow-incomplete-benchmarks only for local smoke tests.")
+    return question_sets, missing
 
 
 def _print(record, file=None):
@@ -145,16 +153,9 @@ def _validate(policy, cases, out, settings, step, report, best):
     return best
 
 
-def _train(args):
-    if args.group_size < 2 or not 0 < args.lr < float("inf"):
-        raise ValueError("GRPO needs --group-size >= 2 and a finite positive --lr")
-    if args.reward_localization and not args.diagnosis_anchors:
-        raise ValueError("--reward-localization requires --diagnosis-anchors for verified first-error labels")
-    if args.out.exists():
-        raise ValueError(f"Output directory already exists: {args.out}")
+def _training_inputs(args, benchmark_root):
     problems = {}
     sources = []
-    benchmark_root = args.benchmark_root.resolve()
     for spec in args.train_data or [DEFAULT_TRAIN]:
         dataset, _, filename = spec.partition(":")
         if dataset not in PROBLEM_DATASETS or not filename:
@@ -168,7 +169,31 @@ def _train(args):
         sources.append({"dataset": dataset, "path": str(path), "unique_added": len(problems) - before})
     if not problems:
         raise ValueError("No training problems with gradable final answers")
-    benchmark_hashes, checked = _known_benchmark_hashes(benchmark_root)
+    return problems, sources
+
+
+def _audit(args):
+    root = args.benchmark_root.resolve()
+    benchmarks, missing = _benchmark_inventory(root, allow_incomplete=args.allow_incomplete_benchmarks)
+    problems, sources = _training_inputs(args, root)
+    excluded = len(problems.keys() & set().union(*benchmarks.values()))
+    _print({"stage": "audit-data", "benchmark_audit_complete": not missing, "missing_benchmark_inputs": missing,
+            "train_sources": sources, "unique_train_questions": len(problems),
+            "overlap_by_benchmark": {name: len(problems.keys() & hashes) for name, hashes in benchmarks.items()},
+            "excluded_benchmark_questions": excluded, "remaining_questions": len(problems) - excluded})
+
+
+def _train(args):
+    if args.group_size < 2 or not 0 < args.lr < float("inf"):
+        raise ValueError("GRPO needs --group-size >= 2 and a finite positive --lr")
+    if args.reward_localization and not args.diagnosis_anchors:
+        raise ValueError("--reward-localization requires --diagnosis-anchors for verified first-error labels")
+    if args.out.exists():
+        raise ValueError(f"Output directory already exists: {args.out}")
+    benchmark_root = args.benchmark_root.resolve()
+    benchmarks, missing = _benchmark_inventory(benchmark_root, allow_incomplete=args.allow_incomplete_benchmarks)
+    benchmark_hashes = set().union(*benchmarks.values())
+    problems, sources = _training_inputs(args, benchmark_root)
     validation_cases, validation_hashes, validation = _validation_cases(args, benchmark_root, benchmark_hashes)
     pool = [problem for key, problem in problems.items() if key not in benchmark_hashes and key not in validation_hashes]
     excluded = len(problems.keys() & benchmark_hashes)
@@ -200,7 +225,8 @@ def _train(args):
                               "anchors": [[asdict(case) for case in pair] for pair in anchor_pairs],
                               "validation": [validation["sha256"], validation["every"]] if validation else None})
     settings = {"protocol": PROTOCOL, "model": model, "seed": args.seed, "train_sources": sources,
-                "checked_benchmarks": checked, "excluded_benchmark_questions": excluded,
+                "checked_benchmarks": list(benchmarks), "excluded_benchmark_questions": excluded,
+                "benchmark_audit_complete": not missing, "missing_benchmark_inputs": missing,
                 "excluded_validation_questions": excluded_validation, "validation": validation,
                 "validation_questions_sha256": sorted(validation_hashes), "resume_signature": signature,
                 "train_questions_sha256": sorted(train_hashes),
@@ -213,7 +239,8 @@ def _train(args):
     if best is not None:
         _write_json(args.out / "best.json", _best_record(best, args.out))
     _print({"stage": "train", "protocol": PROTOCOL, "problems": len(pool), "sources": sources, "model": model, "rewards": rewards,
-            "checked_benchmarks": checked, "excluded_benchmark_questions": excluded,
+            "checked_benchmarks": list(benchmarks), "excluded_benchmark_questions": excluded,
+            "benchmark_audit_complete": not missing, "missing_benchmark_inputs": missing,
             "excluded_validation_questions": excluded_validation, "validation": validation, "completed_steps": completed_steps,
             "resumed_from": str(checkpoint) if checkpoint is not None else None})
     with (args.out / "rollouts.jsonl").open("w", encoding="utf-8") as traces, \
@@ -306,8 +333,15 @@ def _eval(args):
 def main():
     parser = argparse.ArgumentParser(description="Train and evaluate the HSG no-gold baseline")
     commands = parser.add_subparsers(dest="command", required=True)
+    data_options = argparse.ArgumentParser(add_help=False)
+    data_options.add_argument("--train-data", action="append", help=f"Repeat FORMAT:PATH; defaults to {DEFAULT_TRAIN}")
+    data_options.add_argument("--benchmark-root", type=Path, default=Path("data/benchmarks"),
+                              help="Local evaluation datasets used to exclude overlapping training questions")
+    data_options.add_argument("--allow-incomplete-benchmarks", action="store_true",
+                              help="Allow missing benchmark inputs only for local smoke tests")
+    commands.add_parser("audit-data", parents=[data_options], help="Report train/test overlap without loading a model").set_defaults(run=_audit)
     for name in ("train", "eval"):
-        command = commands.add_parser(name)
+        command = commands.add_parser(name, parents=[data_options] if name == "train" else [])
         command.add_argument("--out", required=True, type=Path)
         command.add_argument("--device", default="auto")
         command.add_argument("--seed", type=int, default=42)
@@ -317,9 +351,6 @@ def main():
         if name == "train":
             command.set_defaults(run=_train)
             command.add_argument("--model", default="Qwen/Qwen3-4B")
-            command.add_argument("--train-data", action="append", help=f"Repeat FORMAT:PATH; defaults to {DEFAULT_TRAIN}")
-            command.add_argument("--benchmark-root", type=Path, default=Path("data/benchmarks"),
-                                 help="Local evaluation datasets used to exclude overlapping training questions")
             command.add_argument("--max-train-problems", type=_positive)
             command.add_argument("--steps", type=_positive, default=100)
             command.add_argument("--batch-size", type=_positive, default=1)

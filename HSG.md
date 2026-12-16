@@ -21,7 +21,14 @@ bash init_data.sh --core-only
 bash init_data.sh --check-only --core-only
 ```
 
-脚本同时把六套基准下载到 `data/benchmarks/`。训练程序只读取这些文件的题目做排重，不用它们训练；已确认 GSM8K 训练集与 HSG 测试集有 5 道题重合。MATH 和 NuminaMath-TIR 的排重需要 PyArrow。`config.json` 会记录实际检查了哪些基准和排除题数。
+脚本同时把六套基准下载到 `data/benchmarks/`。HSG 只读取五套数学评测文件的题目做排重，不用它们训练；QuixBugs 不参与数学排重。缺少任何数学评测分片或无法读取 Parquet 时，训练默认拒绝启动；`--allow-incomplete-benchmarks` 只供本地冒烟测试，缺项会记入 `config.json`。训练前可用同一规则审计数据（无需加载模型）：
+
+```bash
+python -m svc.hsg audit-data
+python -m svc.hsg audit-data --train-data gsm8k:data/train/gsm8k/train.jsonl --train-data math:data/train/math --train-data numina:data/train/numinamath-tir/data/train-00000-of-00001.parquet
+```
+
+`overlap_by_benchmark` 按评测集计数；`excluded_benchmark_questions` 对各评测集的重合题取并集，同一题不会重复扣除。排重只检查 Unicode 规范化并移除空白后完全一致的题目，不识别改写或翻译，也不检测基座预训练污染。
 
 ## 2. 先跑小规模训练，再跑 600 步
 

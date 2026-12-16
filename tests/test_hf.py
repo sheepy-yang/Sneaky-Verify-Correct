@@ -1,7 +1,12 @@
 import importlib.util
+import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from dataclasses import asdict, replace
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 
 def local_qwen(base):
@@ -30,6 +35,61 @@ def snapshot(model):
 @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ("torch", "transformers", "peft")),
                      "optional HF dependencies are not installed")
 class HFTest(unittest.TestCase):
+    def test_hsg_cli_resume_matches_uninterrupted_training(self):
+        import torch
+        from safetensors.torch import load_file
+
+        from svc.hf import HFPolicy
+        from svc.hsg import main
+        from svc.hsg_protocol import Diagnosis
+        from svc.protocol import Solution
+
+        sample_model = HFPolicy.sample
+        good = Solution(("1 + 1 = 2",), "2")
+        bad = Solution(("1 + 1 = 3",), "3")
+        hit = Diagnosis(1, "arithmetic", "bad sum", "recompute")
+        miss = Diagnosis(-1, "none", "no error", "keep")
+
+        def sample(policy, request, count, greedy=False):
+            generated = sample_model(policy, request, count, greedy)
+            scripted = {"sneaky": (bad, good), "diagnosis": (hit, miss), "correction": (good,)}[request.role]
+            return [replace(output, text=json.dumps(asdict(value))) for output, value in zip(generated, scripted)]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, data = root / "base", root / "train.jsonl"
+            uninterrupted, resumed = root / "full", root / "resumed"
+            local_qwen(base)
+            data.write_text("\n".join(json.dumps({"id": index, "question": f"Compute one plus one ({index}).", "gold": "2"})
+                                      for index in range(3)), encoding="utf-8")
+            common = ["svc.hsg", "train", "--model", str(base), "--device", "cpu", "--local-files-only",
+                      "--train-data", f"native:{data}", "--benchmark-root", str(root / "benchmarks"), "--steps", "3",
+                      "--save-every", "1", "--group-size", "2", "--max-new-tokens", "12", "--max-context", "512",
+                      "--diagnosis-anchors", "--reward-localization", "--reward-split-format",
+                      "--validation-pairs", "1", "--validate-every", "1"]
+            with patch.object(HFPolicy, "sample", sample), redirect_stdout(StringIO()):
+                with patch("sys.argv", common + ["--out", str(uninterrupted)]):
+                    main()
+                first_step = uninterrupted / "step-00001"
+                with patch("sys.argv", common + ["--out", str(resumed), "--resume", str(first_step)]):
+                    main()
+            paths = [uninterrupted, resumed]
+            full_steps, resumed_steps = [(path / "steps.jsonl").read_text().splitlines() for path in paths]
+            self.assertEqual(full_steps[1:], resumed_steps)
+            self.assertEqual([json.loads(row)["step"] for row in resumed_steps], [2, 3])
+            full_rows, resumed_rows = [[json.loads(row) for row in (path / "rollouts.jsonl").read_text().splitlines()]
+                                       for path in paths]
+            self.assertEqual([row for row in full_rows if row["step"] > 1], resumed_rows)
+            states = [torch.load(path / "training_state.pt", weights_only=True, map_location="cpu") for path in paths]
+            self.assertTrue(states[1]["optimizers"]["hsg"]["state"])
+            self.assertTrue(torch.equal(states[0]["cpu_rng"], states[1]["cpu_rng"]))
+            weights = [load_file(path / "hsg" / "adapter_model.safetensors") for path in paths]
+            self.assertEqual(set(weights[0]), set(weights[1]))
+            self.assertTrue(all(torch.equal(value, weights[1][key]) for key, value in weights[0].items()))
+            best = json.loads((resumed / "best.json").read_text())
+            self.assertEqual(best["step"], 0)
+            self.assertTrue((resumed / best["checkpoint"] / "config.json").is_file())
+
     def test_local_qwen_sft_grpo_and_checkpoint(self):
         import torch
 

@@ -8,13 +8,14 @@ from peft import LoraConfig, PeftModel, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from .demo import advantages
-from .game import Sample
+from .game import Sample, has_reward_signal
 from .protocol import ROLES, messages
 
 
 class HFPolicy:
     def __init__(self, model_id, seed, lr, device, max_context, max_new_tokens,
-                 checkpoint=None, local_only=False, *, adapters=ROLES, role_adapters=None, prompt_builder=messages):
+                 checkpoint=None, local_only=False, *, adapters=ROLES, role_adapters=None, prompt_builder=messages,
+                 trainable_checkpoint=False):
         torch.manual_seed(seed)
         if device == "auto":
             device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
@@ -37,9 +38,10 @@ class HFPolicy:
             self.pad = self.eos
         if checkpoint:
             first, *others = self.adapters
-            self.model = PeftModel.from_pretrained(base, checkpoint / first, adapter_name=first)
+            self.model = PeftModel.from_pretrained(base, checkpoint / first, adapter_name=first,
+                                                   is_trainable=trainable_checkpoint)
             for name in others:
-                self.model.load_adapter(checkpoint / name, adapter_name=name)
+                self.model.load_adapter(checkpoint / name, adapter_name=name, is_trainable=trainable_checkpoint)
         else:
             config = LoraConfig(r=8, lora_alpha=16, lora_dropout=0.0, task_type="CAUSAL_LM",
                                 target_modules=["q_proj", "v_proj"])
@@ -130,7 +132,7 @@ class HFPolicy:
         active = []
         with torch.no_grad():
             for request, samples, rewards in groups:
-                if len(set(rewards)) == 1:
+                if not has_reward_signal(rewards):
                     continue
                 prompt = self._prompt(request)
                 old = [self._log_probs(prompt, sample.tokens) for sample in samples]
@@ -156,3 +158,29 @@ class HFPolicy:
 
     def save(self, directory):
         self.model.save_pretrained(directory, selected_adapters=list(self.adapters), save_embedding_layers=False)
+
+    def save_training_state(self, path):
+        device_rng = None
+        if self.device.type == "cuda":
+            device_rng = torch.cuda.get_rng_state(self.device)
+        elif self.device.type == "mps":
+            device_rng = torch.mps.get_rng_state()
+        state = {"optimizers": {name: optimizer.state_dict() for name, optimizer in self.optimizers.items()},
+                 "cpu_rng": torch.get_rng_state(), "device_rng": device_rng, "device_type": self.device.type}
+        pending = path.with_suffix(".tmp")
+        torch.save(state, pending)
+        pending.replace(path)
+
+    def restore_training_state(self, path):
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        if state["device_type"] != self.device.type:
+            raise ValueError("Training resume needs the same device type as the checkpoint")
+        roles = {adapter: role for role, adapter in self.role_adapters.items() if adapter is not None}
+        for name, saved in state["optimizers"].items():
+            optimizer, _ = self._optimizer(roles[name])
+            optimizer.load_state_dict(saved)
+        torch.set_rng_state(state["cpu_rng"])
+        if self.device.type == "cuda":
+            torch.cuda.set_rng_state(state["device_rng"], self.device)
+        elif self.device.type == "mps":
+            torch.mps.set_rng_state(state["device_rng"])

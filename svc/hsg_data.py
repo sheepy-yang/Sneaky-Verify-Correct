@@ -1,7 +1,12 @@
 import re
 
-from .data import Problem, boxed_solution, equivalent, read_rows
+from .data import Problem, arithmetic_cases, boxed_solution, equivalent, read_rows
 from .protocol import Solution
+
+
+def diagnosis_anchor_pairs(seed):
+    cases = iter(arithmetic_cases(512, seed, "train"))
+    return zip(cases, cases)
 
 
 def normalize_final(answer):

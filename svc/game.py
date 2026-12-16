@@ -15,6 +15,10 @@ class Sample:
     action: Optional[int] = None
 
 
+def has_reward_signal(rewards):
+    return len(set(rewards)) > 1
+
+
 def request_for(role, problem, case=None, feedback=None, reference=None):
     return Request(role, problem.question, problem.arithmetic is not None,
                    candidate=case.solution if case else None, feedback=feedback,

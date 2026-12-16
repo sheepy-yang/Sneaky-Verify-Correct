@@ -7,7 +7,7 @@ from .protocol import Solution
 
 @dataclass(frozen=True)
 class Diagnosis:
-    first_error: int
+    first_error: Optional[int]
     error_type: str
     analysis: str
     guidance: str
